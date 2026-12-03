@@ -1,0 +1,14 @@
+[
+    {
+        "merged": "C:\\Users\\Sourav\\.gradle\\daemon\\8.7\\com.sourav.manualcam.app-debug-23:\\layout_activity_main.xml.flat",
+        "source": "C:\\Users\\Sourav\\.gradle\\daemon\\8.7\\com.sourav.manualcam.app-main-25:\\layout\\activity_main.xml"
+    },
+    {
+        "merged": "com.sourav.manualcam.app-debug-23:/layout_activity_main.xml.flat",
+        "source": "com.sourav.manualcam.app-main-25:/layout/activity_main.xml"
+    },
+    {
+        "merged": "com.sourav.manualcam.app-debug-23:/layout-port_activity_main.xml.flat",
+        "source": "com.sourav.manualcam.app-main-25:/layout-port/activity_main.xml"
+    }
+]

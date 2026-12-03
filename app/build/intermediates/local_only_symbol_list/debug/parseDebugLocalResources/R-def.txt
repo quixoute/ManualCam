@@ -1,0 +1,26 @@
+R_DEF: Internal format may change without notice
+local
+id audioMeter
+id btnCopyUrl
+id btnFlicker
+id btnFocus
+id btnFps
+id btnMic
+id btnRecord
+id btnRes
+id btnStream
+id btnWbAuto
+id seekIso
+id seekShutter
+id seekWb
+id streamInfoBar
+id textureView
+id txtIso
+id txtMicName
+id txtShutter
+id txtStreamInfo
+id txtTimer
+id txtWb
+layout activity_main
+string app_name
+style Theme.ManualCam

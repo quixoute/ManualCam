@@ -1,0 +1,895 @@
+--- /home/claude/MainActivity.orig.kt	2026-11-28 20:05:45.380814927 +0000
++++ ManualCam/app/src/main/java/com/sourav/manualcam/MainActivity.kt	2026-11-30 06:51:36.945842650 +0000
+@@ -2,9 +2,13 @@
+ 
+ import android.Manifest
+ import android.annotation.SuppressLint
++import android.content.ClipData
++import android.content.ClipboardManager
+ import android.content.ContentValues
++import android.content.pm.ActivityInfo
+ import android.content.Context
+ import android.content.pm.PackageManager
++import android.graphics.ImageFormat
+ import android.graphics.Matrix
+ import android.graphics.Rect
+ import android.graphics.RectF
+@@ -21,6 +25,9 @@
+ import android.hardware.camera2.params.ColorSpaceTransform
+ import android.hardware.camera2.params.RggbChannelVector
+ import android.hardware.display.DisplayManager
++import android.media.AudioDeviceCallback
++import android.media.AudioDeviceInfo
++import android.media.AudioManager
+ import android.media.MediaRecorder
+ import android.net.Uri
+ import android.os.Build
+@@ -36,8 +43,10 @@
+ import android.util.Size
+ import android.view.Surface
+ import android.view.TextureView
++import android.view.View
+ import android.view.WindowManager
+ import android.widget.Button
++import android.widget.ProgressBar
+ import android.widget.SeekBar
+ import android.widget.TextView
+ import android.widget.Toast
+@@ -47,11 +56,16 @@
+ import androidx.core.view.WindowCompat
+ import androidx.core.view.WindowInsetsCompat
+ import androidx.core.view.WindowInsetsControllerCompat
++import org.json.JSONArray
++import org.json.JSONObject
++import java.net.Inet4Address
++import java.net.NetworkInterface
+ import java.text.SimpleDateFormat
+ import java.util.Date
+ import java.util.Locale
+ import kotlin.math.abs
+ import kotlin.math.max
++import kotlin.random.Random
+ 
+ class MainActivity : AppCompatActivity() {
+ 
+@@ -68,7 +82,20 @@
+     private lateinit var btnRes: Button
+     private lateinit var btnFps: Button
+     private lateinit var btnWbAuto: Button
++    private lateinit var btnFlicker: Button
++    private var mainsHz = 50              // 0 = anti-flicker off, else mains frequency (50 / 60)
+     private lateinit var btnFocus: Button
++    private lateinit var btnStream: Button
++    private lateinit var btnMic: Button
++    private lateinit var audioMeterBar: ProgressBar
++    private lateinit var txtMicName: TextView
++    private lateinit var audioManager: AudioManager
++    private var audioInputs: List<AudioDeviceInfo> = emptyList()
++    private var audioChoice = -1          // -1 = AUTO, otherwise AudioDeviceInfo.id
++    private var usingSco = false
++    private lateinit var txtStreamInfo: TextView
++    private lateinit var streamInfoBar: View
++    private lateinit var btnCopyUrl: Button
+ 
+     // ---- Camera ----
+     private lateinit var cameraManager: CameraManager
+@@ -121,6 +148,27 @@
+     @Volatile private var isRecording = false
+     private var recordStartMs = 0L
+ 
++    // ---- Wi-Fi streaming (MJPEG over HTTP + web dashboard) ----
++    private val hub = FrameHub()
++    @Volatile private var mjpeg: MjpegSource? = null
++    private var server: StreamServer? = null
++    private var streamUrl: String? = null
++
++    private val remote = object : RemoteControl {
++        override fun stateJson(): JSONObject = remoteState()
++        override fun apply(params: Map<String, String>): String? {
++            mainHandler.post { applyRemote(params) }
++            return null
++        }
++    }
++
++    private val streamInfoRunnable = object : Runnable {
++        override fun run() {
++            updateStreamInfo()
++            mainHandler.postDelayed(this, 1000)
++        }
++    }
++
+     private val timerRunnable = object : Runnable {
+         override fun run() {
+             val s = (SystemClock.elapsedRealtime() - recordStartMs) / 1000
+@@ -133,12 +181,18 @@
+         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { r ->
+             if (r.values.all { it }) {
+                 if (textureView.isAvailable) openCamera()
++                startMeter()
+             } else {
+                 toast("Camera and microphone permissions are required")
+                 finish()
+             }
+         }
+ 
++    private val btPermLauncher =
++        registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
++            if (ok) requestStartRecording() else toast("Bluetooth permission is needed to use a Bluetooth mic")
++        }
++
+     private val displayListener = object : DisplayManager.DisplayListener {
+         override fun onDisplayAdded(displayId: Int) {}
+         override fun onDisplayRemoved(displayId: Int) {}
+@@ -174,16 +228,28 @@
+         btnRes = findViewById(R.id.btnRes)
+         btnFps = findViewById(R.id.btnFps)
+         btnWbAuto = findViewById(R.id.btnWbAuto)
++        btnFlicker = findViewById(R.id.btnFlicker)
+         btnFocus = findViewById(R.id.btnFocus)
++        btnStream = findViewById(R.id.btnStream)
++        btnMic = findViewById(R.id.btnMic)
++        audioMeterBar = findViewById(R.id.audioMeter)
++        txtMicName = findViewById(R.id.txtMicName)
++        txtStreamInfo = findViewById(R.id.txtStreamInfo)
++        streamInfoBar = findViewById(R.id.streamInfoBar)
++        btnCopyUrl = findViewById(R.id.btnCopyUrl)
+ 
+         cameraManager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
++        audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+         if (!selectCamera()) {
+             toast("No back camera with manual sensor control found on this device")
+             finish()
+             return
+         }
+ 
++        mainsHz = loadMainsHz()
+         setupControls()
++        restoreSettings(savedInstanceState)
++        refreshAudioInputs()
+         textureView.surfaceTextureListener = surfaceListener
+         textureView.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> configureTransform() }
+     }
+@@ -193,6 +259,8 @@
+         startBackgroundThread()
+         (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager)
+             .registerDisplayListener(displayListener, mainHandler)
++        audioManager.registerAudioDeviceCallback(audioCallback, mainHandler)
++        refreshAudioInputs()
+         if (hasPermissions()) {
+             if (textureView.isAvailable) openCamera()
+         } else {
+@@ -203,7 +271,10 @@
+     override fun onPause() {
+         (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager)
+             .unregisterDisplayListener(displayListener)
++        audioManager.unregisterAudioDeviceCallback(audioCallback)
+         if (isRecording) stopRecording(restartPreview = false)
++        meter.stop()
++        stopStreaming(rebuild = false)
+         closeCamera()
+         stopBackgroundThread()
+         super.onPause()
+@@ -298,7 +369,7 @@
+         fps = availableFps().let { if (30 in it) 30 else it.first() }
+ 
+         // Shutter: start on the 180-degree rule (1/(2*fps)), nearest allowed
+-        rebuildShutterSlider(preferred = fps * 2)
++        rebuildShutterSlider(preferred = defaultShutter())
+ 
+         // White balance 2500K..8000K in steps of 100K
+         seekWb.max = (8000 - 2500) / 100
+@@ -321,6 +392,24 @@
+             refreshLabels(); updateRepeating()
+         }
+ 
++        btnFlicker.setOnClickListener {
++            mainsHz = when (mainsHz) { 50 -> 60; 60 -> 0; else -> 50 }
++            saveMainsHz()
++            if (mainsHz != 0) {
++                shutterDen = defaultShutter()
++                seekShutter.progress = shutterValues.indexOf(shutterDen)
++                val safe = safeShutters()
++                toast(
++                    "Anti-flicker for $mainsHz Hz mains: " +
++                        (if (safe.isEmpty()) "no flicker-free shutter at this frame rate"
++                        else safe.joinToString(" or ") { "1/$it" })
++                )
++            } else {
++                toast("Anti-flicker off")
++            }
++            refreshLabels(); updateRepeating()
++        }
++
+         btnRes.setOnClickListener {
+             if (isRecording) return@setOnClickListener
+             resIndex = (resIndex + 1) % resolutions.size
+@@ -355,7 +444,22 @@
+         }
+ 
+         btnRecord.setOnClickListener {
+-            if (isRecording) stopRecording(restartPreview = true) else startRecording()
++            if (isRecording) stopRecording(restartPreview = true) else requestStartRecording()
++        }
++
++        btnMic.setOnClickListener {
++            if (!isRecording) cycleMic()
++        }
++
++        btnStream.setOnClickListener {
++            if (mjpeg == null) startStreaming() else stopStreaming(rebuild = true)
++        }
++
++        btnCopyUrl.setOnClickListener {
++            val u = streamUrl ?: return@setOnClickListener
++            (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
++                .setPrimaryClip(ClipData.newPlainText("ManualCam stream address", u))
++            toast("Address copied")
+         }
+ 
+         refreshLabels()
+@@ -369,6 +473,37 @@
+         override fun onStopTrackingTouch(sb: SeekBar) {}
+     }
+ 
++    // ---- anti-flicker: an exposure that is a whole number of light-flicker cycles never beats ----
++
++    /** Mains lights flicker at twice the mains frequency (100 Hz on 50 Hz mains, 120 Hz on 60 Hz). */
++    private fun flickerSafe(den: Int): Boolean = mainsHz == 0 || (2 * mainsHz) % den == 0
++
++    private fun safeShutters(): List<Int> = shutterValues.filter { flickerSafe(it) }
++
++    /** 180-degree rule, or the nearest flicker-free speed when anti-flicker is on. */
++    private fun defaultShutter(): Int {
++        val target = fps * 2
++        if (mainsHz == 0) return target
++        return allowedShutters().filter { flickerSafe(it) }.minByOrNull { abs(it - target) } ?: target
++    }
++
++    private fun defaultMainsHz(): Int {
++        val sixty = setOf(
++            "US", "CA", "MX", "BR", "CO", "VE", "PE", "EC", "CU", "DO", "GT", "HN", "SV", "NI",
++            "CR", "PA", "PR", "JM", "TT", "PH", "KR", "TW", "SA"
++        )
++        return if (Locale.getDefault().country.uppercase(Locale.US) in sixty) 60 else 50
++    }
++
++    private fun loadMainsHz(): Int {
++        val v = getSharedPreferences("manualcam", Context.MODE_PRIVATE).getInt("mainsHz", -1)
++        return if (v == 0 || v == 50 || v == 60) v else defaultMainsHz()
++    }
++
++    private fun saveMainsHz() {
++        getSharedPreferences("manualcam", Context.MODE_PRIVATE).edit().putInt("mainsHz", mainsHz).apply()
++    }
++
+     private fun rebuildShutterSlider(preferred: Int) {
+         shutterValues = allowedShutters()
+         shutterDen = shutterValues.minByOrNull { abs(it - preferred) }!!
+@@ -378,7 +513,9 @@
+ 
+     private fun refreshLabels() {
+         txtIso.text = iso.toString()
+-        txtShutter.text = "1/$shutterDen"
++        txtShutter.text = "1/$shutterDen" + (if (!flickerSafe(shutterDen)) " \u26A0" else "")
++        btnFlicker.text = if (mainsHz == 0) "FLK OFF" else "FLK $mainsHz"
++        updateOrientationLock()
+         txtWb.text = if (awbAuto) "AUTO" else "${kelvin}K"
+         btnWbAuto.text = if (awbAuto) "MANUAL" else "AUTO"
+         btnRes.text = if (videoSize.height >= 2160) "4K" else "${videoSize.height}p"
+@@ -387,6 +524,16 @@
+         btnRes.isEnabled = !isRecording
+         btnFps.isEnabled = !isRecording
+         btnRecord.text = if (isRecording) "STOP" else "REC"
++        btnStream.text = if (mjpeg != null) "LIVE" else "STREAM"
++        btnStream.isEnabled = !isRecording
++        val micNow = resolveMic()
++        txtMicName.text = if (micNow != null) deviceLabel(micNow) else "Phone microphone"
++        btnMic.text = if (audioChoice == -1) {
++            "MIC AUTO" + (if (micNow != null) " - " + micShort(micNow) else "")
++        } else {
++            "MIC " + micShort(micNow)
++        }
++        btnMic.isEnabled = !isRecording
+     }
+ 
+     // =====================================================================
+@@ -445,14 +592,16 @@
+         opening = false
+     }
+ 
+-    private fun startPreview() {
++    private fun startPreview(onReady: (() -> Unit)? = null) {
+         val device = cameraDevice ?: return
+         val tex = textureView.surfaceTexture ?: return
+         closeSession()
+         tex.setDefaultBufferSize(previewSize.width, previewSize.height)
+         val surface = Surface(tex)
+         previewSurface = surface
+-        createSession(device, listOf(surface), null)
++        val surfaces = mutableListOf(surface)
++        mjpeg?.let { surfaces.add(it.surface) }
++        createSession(device, surfaces, onReady)
+     }
+ 
+     @Suppress("DEPRECATION")
+@@ -466,7 +615,18 @@
+                     onReady?.invoke()
+                 }
+                 override fun onConfigureFailed(s: CameraCaptureSession) {
+-                    runOnUiThread { toast("Failed to configure camera session") }
++                    val extra = mjpeg?.surface
++                    if (extra != null && surfaces.contains(extra)) {
++                        // This phone can't combine the stream output with the current outputs
++                        // (e.g. 4K recording + preview + stream). Drop the stream and carry on.
++                        runOnUiThread {
++                            toast("This phone can't stream in this mode - streaming stopped")
++                            stopStreaming(rebuild = false, touchSession = false)
++                        }
++                        createSession(device, surfaces.filter { it !== extra }, onReady)
++                    } else {
++                        runOnUiThread { toast("Failed to configure camera session") }
++                    }
+                 }
+             }, bgHandler)
+         } catch (e: Exception) {
+@@ -654,7 +814,7 @@
+     private fun displayRotation(): Int =
+         (getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay.rotation
+ 
+-    private fun setUpRecorder() {
++    private fun setUpRecorder(useSelectedMic: Boolean = true) {
+         val name = "ManualCam_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".mp4"
+         val values = ContentValues().apply {
+             put(MediaStore.Video.Media.DISPLAY_NAME, name)
+@@ -679,8 +839,23 @@
+         var bitrate = if (size.height >= 2160) 100_000_000 else 40_000_000
+         if (fps >= 50) bitrate = bitrate * 3 / 2
+ 
++        val mic = if (useSelectedMic) resolveMic() else null
++        val bt = mic != null && isBtMic(mic)
++        val rates = mic?.sampleRates ?: IntArray(0)
++        val audioRate = when {
++            bt -> rates.maxOrNull() ?: 16000
++            rates.isNotEmpty() && 48000 !in rates -> rates.maxOrNull() ?: 48000
++            else -> 48000
++        }
++
+         val r = newRecorder()
+         r.setAudioSource(MediaRecorder.AudioSource.MIC)
++        if (mic != null) r.setPreferredDevice(mic)
++        if (bt) {
++            r.setAudioChannels(1)
++        } else if (mic != null && isUsbMic(mic) && mic.channelCounts.contains(2)) {
++            r.setAudioChannels(2)
++        }
+         r.setVideoSource(MediaRecorder.VideoSource.SURFACE)
+         r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+         r.setOutputFile(pfd!!.fileDescriptor)
+@@ -689,8 +864,8 @@
+         r.setVideoSize(size.width, size.height)
+         r.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+         r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+-        r.setAudioEncodingBitRate(192_000)
+-        r.setAudioSamplingRate(48_000)
++        r.setAudioEncodingBitRate(if (bt) 64_000 else 192_000)
++        r.setAudioSamplingRate(audioRate)
+         r.setOrientationHint(hint)
+         r.prepare()
+         recorder = r
+@@ -707,17 +882,32 @@
+         pfd = null
+         currentUri?.let { try { contentResolver.delete(it, null, null) } catch (e: Exception) {} }
+         currentUri = null
++        releaseAudioRoute()
+     }
+ 
+     private fun startRecording() {
+         val device = cameraDevice ?: return
+         val tex = textureView.surfaceTexture ?: return
++        meter.stop()                                  // free the mic input for MediaRecorder
+         try {
+             setUpRecorder()
+         } catch (e: Exception) {
+-            toast("Recorder setup failed: ${e.message}")
+             discardOutput()
+-            return
++            var recovered = false
++            if (resolveMic() != null) {
++                toast("Selected mic failed (${e.message}) - using the phone mic instead")
++                try {
++                    setUpRecorder(useSelectedMic = false)
++                    recovered = true
++                } catch (e2: Exception) {
++                    discardOutput()
++                }
++            }
++            if (!recovered) {
++                toast("Recorder setup failed: ${e.message}")
++                startMeter()
++                return
++            }
+         }
+         closeSession()
+         tex.setDefaultBufferSize(previewSize.width, previewSize.height)
+@@ -725,20 +915,26 @@
+         previewSurface = preview
+         val recSurface = recorder!!.surface
+ 
+-        createSession(device, listOf(preview, recSurface)) {
++        val recSurfaces = mutableListOf(preview, recSurface)
++        mjpeg?.let { recSurfaces.add(it.surface) }
++        createSession(device, recSurfaces) {
+             try {
+                 recorder?.start()
+                 isRecording = true
++                val routed = recorder?.routedDevice
++                if (routed != null) toast("Audio from: " + deviceLabel(routed))
+                 recordStartMs = SystemClock.elapsedRealtime()
+                 runOnUiThread {
+                     refreshLabels()
+                     mainHandler.post(timerRunnable)
++                    mainHandler.post(recMeterRunnable)
+                 }
+             } catch (e: Exception) {
+                 runOnUiThread {
+                     toast("Could not start recording: ${e.message}")
+                     discardOutput()
+                     startPreview()
++                    startMeter()
+                 }
+             }
+         }
+@@ -748,6 +944,7 @@
+         if (!isRecording) return
+         isRecording = false
+         mainHandler.removeCallbacks(timerRunnable)
++        mainHandler.removeCallbacks(recMeterRunnable)
+         txtTimer.text = "00:00"
+ 
+         try { session?.stopRepeating(); session?.abortCaptures() } catch (e: Exception) {}
+@@ -771,8 +968,409 @@
+             }
+         }
+         currentUri = null
++        releaseAudioRoute()
++        refreshLabels()
++        if (restartPreview) {
++            startPreview()
++            startMeter()
++        }
++    }
++
++    // =====================================================================
++    // Wi-Fi streaming + remote dashboard
++    // =====================================================================
++
++    private fun startStreaming() {
++        if (mjpeg != null || isRecording || cameraDevice == null) return
++        val ip = localIpv4()
++        if (ip == null) {
++            toast("Connect the phone to Wi-Fi (or turn on its hotspot) first")
++            return
++        }
++        val size = pickStreamSize()
++        if (size == null) {
++            toast("No suitable stream size on this camera")
++            return
++        }
++        val accessKey = Random.nextInt(100000, 1000000).toString()
++        val page = try { assets.open("dashboard.html").use { it.readBytes() } } catch (e: Exception) {
++            toast("dashboard.html missing from assets"); return
++        }
++        val srv = StreamServer(hub, remote, page, accessKey, contentResolver)
++        if (!srv.start()) {
++            toast("Could not open a network port")
++            return
++        }
++        server = srv
++        streamUrl = "http://$ip:${srv.port}/?key=$accessKey"
++        mjpeg = MjpegSource(size.width, size.height, hub).also { it.rotation = streamRotation() }
++        startPreview()                       // rebuild the session with the extra output
++        refreshLabels()
++        mainHandler.post(streamInfoRunnable)
++    }
++
++    /**
++     * @param rebuild      rebuild the preview session without the stream output
++     * @param touchSession false when the caller is already replacing the session itself
++     */
++    private fun stopStreaming(rebuild: Boolean, touchSession: Boolean = true) {
++        val src = mjpeg
++        if (src == null && server == null) return
++        mainHandler.removeCallbacks(streamInfoRunnable)
++        server?.stop(); server = null
++        mjpeg = null
++        streamUrl = null
++        streamInfoBar.visibility = View.GONE
++        if (!touchSession) {
++            src?.close()
++        } else if (rebuild && !isRecording && cameraDevice != null) {
++            startPreview { src?.close() }    // close the reader only after the new session is live
++        } else {
++            closeSession()
++            src?.close()
++        }
++        refreshLabels()
++    }
++
++    private fun updateStreamInfo() {
++        val u = streamUrl ?: return
++        streamInfoBar.visibility = View.VISIBLE
++        txtStreamInfo.text = "Open on your PC:  $u\nviewers: ${hub.viewerCount}"
++    }
++
++    /** 1280-wide (or smaller) YUV size with the same aspect ratio as the video. */
++    private fun pickStreamSize(): Size? {
++        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return null
++        val sizes = map.getOutputSizes(ImageFormat.YUV_420_888) ?: return null
++        val v = videoSize
++        return sizes.filter { it.width * v.height == it.height * v.width && it.width <= 1280 }
++            .maxByOrNull { it.width }
++            ?: sizes.filter { it.width <= 1280 }.maxByOrNull { it.width * it.height }
++    }
++
++    /** Clockwise degrees the raw frame must be turned to look upright (same rule as the recorder's orientation hint). */
++    private fun streamRotation(): Int {
++        val rotDeg = when (displayRotation()) {
++            Surface.ROTATION_90 -> 90
++            Surface.ROTATION_180 -> 180
++            Surface.ROTATION_270 -> 270
++            else -> 0
++        }
++        return (sensorOrientation - rotDeg + 360) % 360
++    }
++
++    private fun localIpv4(): String? {
++        val all = try { NetworkInterface.getNetworkInterfaces()?.toList() } catch (e: Exception) { null }
++            ?: return null
++        val cands = all.filter { it.isUp && !it.isLoopback }.flatMap { ni ->
++            ni.inetAddresses.toList()
++                .filterIsInstance<Inet4Address>()
++                .filter { !it.isLoopbackAddress }
++                .map { ni.name to (it.hostAddress ?: "") }
++        }.filter { it.second.isNotEmpty() }
++        return (cands.firstOrNull { it.first.startsWith("wlan") }
++            ?: cands.firstOrNull { it.second.startsWith("192.168.") || it.second.startsWith("10.") || it.second.startsWith("172.") }
++            ?: cands.firstOrNull())?.second
++    }
++
++    private fun remoteState(): JSONObject = JSONObject().apply {
++        put("iso", iso)
++        put("isoValues", JSONArray(isoValues))
++        put("shutter", shutterDen)
++        put("shutterValues", JSONArray(shutterValues))
++        put("kelvin", kelvin)
++        put("awbAuto", awbAuto)
++        put("manualWb", supportsManualWb)
++        put("focusLocked", focusLocked)
++        put("canLockFocus", canLockFocus)
++        put("fps", fps)
++        put("fpsOptions", JSONArray(availableFps()))
++        put("res", videoSize.height)
++        put("resolutions", JSONArray(resolutions.map { it.height }))
++        put("recording", isRecording)
++        put("flicker", mainsHz)
++        put("mic", resolveMic()?.let { deviceLabel(it) } ?: "Phone microphone")
++        put("micLevel", micLevel)
++        put("micLabel", resolveMic()?.let { deviceLabel(it) } ?: "Phone microphone (default)")
++        put("micChoice", audioChoice)
++        put("micOptions", JSONArray().also { arr ->
++            audioInputs.forEach { arr.put(JSONObject().put("id", it.id).put("label", deviceLabel(it))) }
++        })
++        put("streamW", mjpeg?.width ?: 0)
++        put("streamH", mjpeg?.height ?: 0)
++    }
++
++    /** Runs on the UI thread. Mirrors what the on-screen controls do. */
++    private fun applyRemote(p: Map<String, String>) {
++        p["iso"]?.toIntOrNull()?.let { v ->
++            iso = isoValues.minByOrNull { abs(it - v) } ?: iso
++            seekIso.progress = isoValues.indexOf(iso)
++        }
++        p["shutter"]?.toIntOrNull()?.let { v ->
++            shutterDen = shutterValues.minByOrNull { abs(it - v) } ?: shutterDen
++            seekShutter.progress = shutterValues.indexOf(shutterDen)
++        }
++        p["kelvin"]?.toIntOrNull()?.let { v ->
++            kelvin = (v.coerceIn(2500, 8000) / 100) * 100
++            seekWb.progress = (kelvin - 2500) / 100
++        }
++        p["awb"]?.let {
++            awbAuto = it == "1"
++            seekWb.isEnabled = !awbAuto
++        }
++        val focusCmd = p["focus"]
++        if (focusCmd == "lock" && !focusLocked && canLockFocus) {
++            val d = lastFocusDistance
++            if (d != null) {
++                lockedFocusDistance = d
++                focusLocked = true
++            }
++        } else if (focusCmd == "auto") {
++            focusLocked = false
++        }
++        if (!isRecording) {
++            p["res"]?.toIntOrNull()?.let { h ->
++                val idx = resolutions.indexOfFirst { it.height == h }
++                if (idx >= 0) {
++                    resIndex = idx
++                    val opts = availableFps()
++                    if (fps !in opts) fps = opts.lastOrNull { it <= fps } ?: opts.first()
++                    rebuildShutterSlider(preferred = shutterDen)
++                }
++            }
++            p["fps"]?.toIntOrNull()?.let { f ->
++                if (f in availableFps()) {
++                    fps = f
++                    rebuildShutterSlider(preferred = shutterDen)
++                }
++            }
++        }
++        val micCmd = p["mic"]
++        if (micCmd != null && !isRecording) {
++            setMicChoice(if (micCmd == "auto") -1 else (micCmd.toIntOrNull() ?: -1))
++        }
++        p["flicker"]?.toIntOrNull()?.let { h ->
++            if (h == 0 || h == 50 || h == 60) {
++                mainsHz = h
++                saveMainsHz()
++                if (h != 0) {
++                    shutterDen = defaultShutter()
++                    seekShutter.progress = shutterValues.indexOf(shutterDen)
++                }
++            }
++        }
++        val recCmd = p["rec"]
++        if (recCmd == "1" && !isRecording) {
++            requestStartRecording()
++        } else if (recCmd == "0" && isRecording) {
++            stopRecording(restartPreview = true)
++        }
++        refreshLabels()
++        updateRepeating()
++    }
++
++    // =====================================================================
++    // Microphone selection (phone mic / USB receiver e.g. DJI Mic Mini / Bluetooth)
++    // =====================================================================
++
++    private val audioCallback = object : AudioDeviceCallback() {
++        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
++            refreshAudioInputs()
++            val usb = addedDevices.firstOrNull { it.isSource && isUsbMic(it) }
++            if (usb != null) toast("Mic connected: " + deviceLabel(usb))
++            val djiBt = addedDevices.firstOrNull { it.isSource && isBtMic(it) && looksLikeDji(it) }
++            if (djiBt != null) toast("DJI mic found over Bluetooth - tap MIC to use it (the USB receiver sounds better)")
++        }
++        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
++            refreshAudioInputs()
++        }
++    }
++
++    private fun looksLikeDji(d: AudioDeviceInfo): Boolean {
++        val n = d.productName?.toString().orEmpty()
++        return n.contains("DJI", ignoreCase = true) || n.contains("Mic Mini", ignoreCase = true)
++    }
++
++    private fun isUsbMic(d: AudioDeviceInfo): Boolean =
++        d.type == AudioDeviceInfo.TYPE_USB_DEVICE || d.type == AudioDeviceInfo.TYPE_USB_HEADSET
++
++    private fun isBtMic(d: AudioDeviceInfo): Boolean =
++        d.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || d.type == AudioDeviceInfo.TYPE_BLE_HEADSET
++
++    private fun deviceLabel(d: AudioDeviceInfo): String {
++        val name = d.productName?.toString()?.trim().orEmpty()
++        return when {
++            isUsbMic(d) -> "USB: " + name.ifEmpty { "audio device" }
++            isBtMic(d) -> "Bluetooth: " + name.ifEmpty { "headset mic" }
++            d.type == AudioDeviceInfo.TYPE_WIRED_HEADSET -> "Wired headset"
++            else -> "Phone microphone"
++        }
++    }
++
++    private fun micShort(d: AudioDeviceInfo?): String = when {
++        d == null -> "PHONE"
++        isUsbMic(d) -> "USB"
++        isBtMic(d) -> "BT"
++        d.type == AudioDeviceInfo.TYPE_WIRED_HEADSET -> "WIRED"
++        else -> "PHONE"
++    }
++
++    private fun refreshAudioInputs() {
++        val all = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS).filter {
++            isUsbMic(it) || isBtMic(it) ||
++                it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
++                it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC
++        }
++        val builtin = all.filter { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }.take(1)
++        audioInputs = builtin + all.filter { it.type != AudioDeviceInfo.TYPE_BUILTIN_MIC }
++        if (audioChoice != -1 && audioInputs.none { it.id == audioChoice }) audioChoice = -1
++        runOnUiThread {
++            refreshLabels()
++            startMeter()
++        }
++    }
++
++    /** AUTO = a USB mic if one is plugged in, otherwise the system default. */
++    private fun resolveMic(): AudioDeviceInfo? {
++        if (audioChoice != -1) return audioInputs.firstOrNull { it.id == audioChoice }
++        return audioInputs.firstOrNull { isUsbMic(it) && looksLikeDji(it) }
++            ?: audioInputs.firstOrNull { isUsbMic(it) }
++    }
++
++    private fun setMicChoice(id: Int) {
++        audioChoice = id
++        val m = resolveMic()
++        toast("Mic: " + (if (m != null) deviceLabel(m) else "system default"))
++        refreshLabels()
++        startMeter()
++    }
++
++    private fun cycleMic() {
++        val ids = listOf(-1) + audioInputs.map { it.id }
++        setMicChoice(ids[(ids.indexOf(audioChoice) + 1) % ids.size])
++    }
++
++    /** Starts a recording; a Bluetooth mic needs its audio link opened (and a moment to connect) first. */
++    private fun requestStartRecording() {
++        val mic = resolveMic()
++        if (mic != null && isBtMic(mic)) {
++            if (Build.VERSION.SDK_INT >= 31 &&
++                ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT)
++                != PackageManager.PERMISSION_GRANTED
++            ) {
++                btPermLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
++                return
++            }
++            routeBluetoothMic(mic)
++            toast("Connecting Bluetooth mic...")
++            mainHandler.postDelayed({ if (!isRecording) startRecording() }, 1500)
++        } else {
++            startRecording()
++        }
++    }
++
++    @Suppress("DEPRECATION")
++    private fun routeBluetoothMic(mic: AudioDeviceInfo) {
++        if (Build.VERSION.SDK_INT >= 31) {
++            val dev = audioManager.availableCommunicationDevices
++                .firstOrNull { it.type == mic.type && it.address == mic.address }
++            if (dev != null) {
++                audioManager.setCommunicationDevice(dev)
++                usingSco = true
++            }
++        } else {
++            audioManager.startBluetoothSco()
++            audioManager.isBluetoothScoOn = true
++            usingSco = true
++        }
++    }
++
++    @Suppress("DEPRECATION")
++    private fun releaseAudioRoute() {
++        if (!usingSco) return
++        usingSco = false
++        try {
++            if (Build.VERSION.SDK_INT >= 31) {
++                audioManager.clearCommunicationDevice()
++            } else {
++                audioManager.stopBluetoothSco()
++                audioManager.isBluetoothScoOn = false
++            }
++        } catch (e: Exception) {
++        }
++    }
++
++    // =====================================================================
++    // Microphone level meter
++    // =====================================================================
++
++    @Volatile private var micLevel = 0
++    private val meter = AudioMeter { level -> runOnUiThread { showLevel(level) } }
++
++    private val recMeterRunnable = object : Runnable {
++        override fun run() {
++            val amp = try { recorder?.maxAmplitude ?: 0 } catch (e: Exception) { 0 }
++            showLevel(AudioMeter.levelFromPeak(amp))
++            if (isRecording) mainHandler.postDelayed(this, 80)
++        }
++    }
++
++    /** Fast attack, slow release, like a real meter. */
++    private fun showLevel(level: Int) {
++        val shown = max(level, micLevel - 8)
++        micLevel = shown
++        audioMeterBar.progress = shown
++    }
++
++    /** Idle meter on the selected mic. A Bluetooth mic only opens while recording, so it is skipped. */
++    private fun startMeter() {
++        if (isRecording || !hasPermissions()) return
++        val mic = resolveMic()
++        if (mic != null && isBtMic(mic)) {
++            meter.stop()
++            return
++        }
++        meter.start(mic)
++    }
++
++    // =====================================================================
++    // Orientation (portrait + landscape)
++    // =====================================================================
++
++    /** Free rotation while idle; frozen while recording or streaming (the file's orientation is fixed at start). */
++    private fun updateOrientationLock() {
++        val want = if (isRecording || mjpeg != null) ActivityInfo.SCREEN_ORIENTATION_LOCKED
++        else ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
++        if (requestedOrientation != want) requestedOrientation = want
++    }
++
++    override fun onSaveInstanceState(outState: Bundle) {
++        super.onSaveInstanceState(outState)
++        outState.putInt("iso", iso)
++        outState.putInt("shutter", shutterDen)
++        outState.putInt("kelvin", kelvin)
++        outState.putBoolean("awb", awbAuto)
++        outState.putInt("fps", fps)
++        outState.putInt("res", resIndex)
++        outState.putInt("mic", audioChoice)
++    }
++
++    /** Rotating the phone recreates the screen; put the manual settings back as they were. */
++    private fun restoreSettings(b: Bundle?) {
++        if (b == null) return
++        val r = b.getInt("res", -1)
++        if (r in resolutions.indices) resIndex = r
++        val f = b.getInt("fps", 0)
++        if (f in availableFps()) fps = f
++        iso = isoValues.minByOrNull { abs(it - b.getInt("iso", iso)) } ?: iso
++        seekIso.progress = isoValues.indexOf(iso)
++        rebuildShutterSlider(preferred = b.getInt("shutter", shutterDen))
++        kelvin = b.getInt("kelvin", kelvin).coerceIn(2500, 8000)
++        seekWb.progress = (kelvin - 2500) / 100
++        awbAuto = b.getBoolean("awb", awbAuto)
++        seekWb.isEnabled = !awbAuto
++        audioChoice = b.getInt("mic", -1)
+         refreshLabels()
+-        if (restartPreview) startPreview()
+     }
+ 
+     // =====================================================================
+@@ -805,10 +1403,20 @@
+             val scale = minOf(vh / ph, vw / pw)
+             matrix.postScale(scale, scale, cx, cy)
+             matrix.postRotate(90f * (rotation - 2), cx, cy)
+-        } else if (rotation == Surface.ROTATION_180) {
+-            matrix.postRotate(180f, cx, cy)
++        } else {
++            // Portrait: the preview arrives upright (ph wide x pw tall). Fit it without stretching.
++            val aspect = ph / pw
++            var fw = vw
++            var fh = vw / aspect
++            if (fh > vh) {
++                fh = vh
++                fw = vh * aspect
++            }
++            matrix.setScale(fw / vw, fh / vh, cx, cy)
++            if (rotation == Surface.ROTATION_180) matrix.postRotate(180f, cx, cy)
+         }
+         textureView.setTransform(matrix)
++        mjpeg?.rotation = streamRotation()
+     }
+ 
+     private fun startBackgroundThread() {
+@@ -828,7 +1436,10 @@
+     }
+ 
+     companion object {
+-        private val ALL_SHUTTERS = listOf(50, 60, 80, 100, 120, 160, 200, 400)
++        private val ALL_SHUTTERS = listOf(
++            50, 60, 80, 100, 120, 160, 200, 250, 320, 400,
++            500, 640, 800, 1000, 1250, 1600, 2000
++        )
+         private val FPS_OPTIONS = listOf(24, 25, 30, 60)
+         private val IDENTITY_TRANSFORM = ColorSpaceTransform(
+             intArrayOf(1, 1, 0, 1, 0, 1, 0, 1, 1, 1, 0, 1, 0, 1, 0, 1, 1, 1)
